@@ -1,0 +1,18 @@
+# Runtime logs and systemd journal exports
+*.journal
+*.log
+
+# Live secrets, registries, and environment configs
+.env
+*.env
+users.registry
+stack.conf
+
+# TLS certificates, private keys, and SQLite databases/backups
+*.key
+*.pem
+*.crt
+*.db
+*.db-wal
+*.db-shm
+*.db.bak*
