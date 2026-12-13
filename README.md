@@ -15,3 +15,24 @@ LAN Browser (Trusted SAN Cert)
 Open WebUI (127.0.0.1:8080, user: openwebui-svc, zero elevated capabilities)
   ├──▶ Hermes Profile: alice (127.0.0.1:8642, user: hermes-svc) ──┬──▶ Ollama (127.0.0.1:11434, Gemma 4)
   └──▶ Hermes Profile: bob   (127.0.0.1:8643, user: hermes-svc) ──┴──▶ Docker Sandbox (python:3.12-slim, --network=none)
+
+---
+
+## Localhost-only mode
+
+For a single workstation with no LAN exposure:
+
+```bash
+./deploy-lan-ai-stack.sh --localhost   # --lan switches back
+./verify.sh                            # fails if a stack port is not loopback only
+```
+
+Open WebUI is served at `http://127.0.0.1:8080`. Nginx and TLS are skipped, and any LAN site and UFW web rules from an earlier run are removed. The choice is saved, so later runs keep it unless you change it (`--reset` wipes it).
+
+"Localhost only" restricts inbound access. Outbound traffic (model downloads, web search) is unaffected, SSH rules are left alone, and other accounts on the same machine can still reach the loopback ports.
+
+To use it from another machine, tunnel over SSH with the same local port:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 <admin>@<host>
+```

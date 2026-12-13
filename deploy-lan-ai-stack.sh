@@ -7,6 +7,7 @@ set -euo pipefail
 #     -> Hermes Profiles (127.0.0.1:8642+, user: hermes-svc)
 #     -> Open WebUI HTTP (127.0.0.1:8080, user: openwebui-svc, zero capabilities)
 #     -> Nginx HTTPS Reverse Proxy (LAN:443 + LAN:80 redirect, self-signed SAN TLS)
+# Exposure: 'lan' (default) or 'localhost' (loopback only: no Nginx, no web ports opened)
 # Power: Activity-aware idle auto-suspend + pre-sleep VRAM unload
 # ==============================================================================
 
@@ -40,10 +41,19 @@ STACK_CONF="${STATE_DIR}/stack.conf"
 WEBUI_ENV_FILE="${STATE_DIR}/webui.env"
 
 CLEAN_MODE=""
-case "${1:-}" in
-  --clean) CLEAN_MODE="2" ;;
-  --reset) CLEAN_MODE="3" ;;
-esac
+EXPOSURE_ARG=""
+for arg in "$@"; do
+  case "${arg}" in
+    --clean) CLEAN_MODE="2" ;;
+    --reset) CLEAN_MODE="3" ;;
+    --localhost) EXPOSURE_ARG="localhost" ;;
+    --lan) EXPOSURE_ARG="lan" ;;
+    *)
+      echo "Usage: $0 [--clean|--reset] [--localhost|--lan]" >&2
+      exit 1
+      ;;
+  esac
+done
 
 # ------------------------------------------------------------------------------
 # Helper Functions (Idempotent Root-Privileged File & Service Operations)
@@ -114,6 +124,11 @@ if [[ -z "${CLEAN_MODE}" ]]; then
   CLEAN_MODE="${INPUT_CLEAN:-1}"
 fi
 
+# Remember any previous LAN binding before --reset can wipe it (needed to revoke UFW rules)
+PREV_LAN_IP=$(sudo_get_env_val "${STACK_CONF}" "LAN_IP")
+PREV_LAN_IFACE=$(sudo_get_env_val "${STACK_CONF}" "LAN_IFACE")
+PREV_LAN_SUBNET=$(sudo_get_env_val "${STACK_CONF}" "LAN_SUBNET")
+
 if [[ "${CLEAN_MODE}" == "2" ]]; then
   echo "==> Cleaning runtime state (stopping services, clearing PIDs, resetting failed units)..."
   sudo systemctl stop nginx open-webui.service 'hermes-profile@*.service' ollama.service lan-ai-idle-suspend.timer 2>/dev/null || true
@@ -175,6 +190,7 @@ SAVED_LAN_IFACE=$(sudo_get_env_val "${STACK_CONF}" "LAN_IFACE")
 SAVED_LAN_SUBNET=$(sudo_get_env_val "${STACK_CONF}" "LAN_SUBNET")
 SAVED_SANDBOX_MODE=$(sudo_get_env_val "${STACK_CONF}" "SANDBOX_MODE")
 SAVED_IDLE_MINS=$(sudo_get_env_val "${STACK_CONF}" "IDLE_SUSPEND_MINS")
+SAVED_EXPOSURE_MODE=$(sudo_get_env_val "${STACK_CONF}" "EXPOSURE_MODE")
 
 echo ""
 echo "Select Ollama Gemma 4 Model:"
@@ -195,15 +211,38 @@ else
   OLLAMA_MODEL="gemma4:12b"
 fi
 
-echo ""
-read -rp "LAN Interface [default: ${SAVED_LAN_IFACE:-${DEFAULT_IFACE}}]: " INPUT_IFACE
-LAN_IFACE="${INPUT_IFACE:-${SAVED_LAN_IFACE:-${DEFAULT_IFACE}}}"
+if [[ -n "${EXPOSURE_ARG}" ]]; then
+  EXPOSURE_MODE="${EXPOSURE_ARG}"
+else
+  DEFAULT_EXPOSURE_CHOICE=1
+  [[ "${SAVED_EXPOSURE_MODE}" == "localhost" ]] && DEFAULT_EXPOSURE_CHOICE=2
+  echo ""
+  echo "Select Network Exposure:"
+  echo "  1) LAN        (Nginx HTTPS on the LAN IP; reachable from other devices)"
+  echo "  2) Localhost  (Loopback only: http://127.0.0.1:${WEBUI_INTERNAL_PORT}; no Nginx, no web ports opened)"
+  read -rp "Choice [default: ${DEFAULT_EXPOSURE_CHOICE}]: " INPUT_EXPOSURE
+  case "${INPUT_EXPOSURE:-${DEFAULT_EXPOSURE_CHOICE}}" in
+    1) EXPOSURE_MODE="lan" ;;
+    2) EXPOSURE_MODE="localhost" ;;
+    *) echo "Error: choose 1 or 2." >&2; exit 1 ;;
+  esac
+fi
 
-read -rp "Ubuntu LAN IP for Nginx HTTPS reverse proxy [default: ${SAVED_LAN_IP:-${DEFAULT_LAN_IP}}]: " INPUT_IP
-LAN_IP="${INPUT_IP:-${SAVED_LAN_IP:-${DEFAULT_LAN_IP}}}"
+LAN_IFACE="${SAVED_LAN_IFACE:-${DEFAULT_IFACE}}"
+LAN_IP="${SAVED_LAN_IP:-${DEFAULT_LAN_IP}}"
+LAN_SUBNET="${SAVED_LAN_SUBNET:-${DEFAULT_SUBNET}}"
 
-read -rp "LAN Subnet CIDR for UFW firewall [default: ${SAVED_LAN_SUBNET:-${DEFAULT_SUBNET}}]: " INPUT_SUBNET
-LAN_SUBNET="${INPUT_SUBNET:-${SAVED_LAN_SUBNET:-${DEFAULT_SUBNET}}}"
+if [[ "${EXPOSURE_MODE}" == "lan" ]]; then
+  echo ""
+  read -rp "LAN Interface [default: ${LAN_IFACE}]: " INPUT_IFACE
+  LAN_IFACE="${INPUT_IFACE:-${LAN_IFACE}}"
+
+  read -rp "Ubuntu LAN IP for Nginx HTTPS reverse proxy [default: ${LAN_IP}]: " INPUT_IP
+  LAN_IP="${INPUT_IP:-${LAN_IP}}"
+
+  read -rp "LAN Subnet CIDR for UFW firewall [default: ${LAN_SUBNET}]: " INPUT_SUBNET
+  LAN_SUBNET="${INPUT_SUBNET:-${LAN_SUBNET}}"
+fi
 
 echo ""
 echo "Select Agent Tool Execution Policy for LAN Users:"
@@ -237,9 +276,12 @@ RUN_HOST_SETUP="${RUN_HOST_SETUP:-N}"
 # Persist choices
 sudo_upsert_env "${STACK_CONF}" "MODEL_CHOICE" "${MODEL_CHOICE}"
 sudo_upsert_env "${STACK_CONF}" "CUSTOM_MODEL" "${CUSTOM_MODEL}"
-sudo_upsert_env "${STACK_CONF}" "LAN_IFACE" "${LAN_IFACE}"
-sudo_upsert_env "${STACK_CONF}" "LAN_IP" "${LAN_IP}"
-sudo_upsert_env "${STACK_CONF}" "LAN_SUBNET" "${LAN_SUBNET}"
+sudo_upsert_env "${STACK_CONF}" "EXPOSURE_MODE" "${EXPOSURE_MODE}"
+if [[ "${EXPOSURE_MODE}" == "lan" ]]; then
+  sudo_upsert_env "${STACK_CONF}" "LAN_IFACE" "${LAN_IFACE}"
+  sudo_upsert_env "${STACK_CONF}" "LAN_IP" "${LAN_IP}"
+  sudo_upsert_env "${STACK_CONF}" "LAN_SUBNET" "${LAN_SUBNET}"
+fi
 sudo_upsert_env "${STACK_CONF}" "SANDBOX_MODE" "${SANDBOX_MODE}"
 sudo_upsert_env "${STACK_CONF}" "IDLE_SUSPEND_MINS" "${IDLE_SUSPEND_MINS}"
 
@@ -259,26 +301,46 @@ sudo chmod 0600 "${USERS_REGISTRY}"
 USER_COUNT=$(sudo grep -cve '^\s*$' "${USERS_REGISTRY}" || echo 1)
 [[ "${USER_COUNT}" -lt 1 ]] && USER_COUNT=1
 
+# Close LAN exposure first, so a failure later in the run cannot leave it open
+if [[ "${EXPOSURE_MODE}" == "localhost" ]]; then
+  echo "==> Localhost mode: removing LAN-facing Nginx site and web firewall rules..."
+  sudo rm -f "${NGINX_SITE_ENABLED}" "${NGINX_SITE_AVAIL}" "${NGINX_CONFD_FILE}"
+  if systemctl is-active --quiet nginx 2>/dev/null; then
+    # restart (not reload) so established LAN connections are dropped too
+    sudo systemctl restart nginx || sudo systemctl stop nginx
+  fi
+  if command -v ufw >/dev/null 2>&1 && [[ -n "${PREV_LAN_IFACE}" && -n "${PREV_LAN_IP}" && -n "${PREV_LAN_SUBNET}" ]]; then
+    for port in 443 80; do
+      sudo ufw delete allow in on "${PREV_LAN_IFACE}" from "${PREV_LAN_SUBNET}" to "${PREV_LAN_IP}" port "${port}" proto tcp || true
+    done
+  fi
+fi
+
 # ------------------------------------------------------------------------------
 # Step 2: Host Prerequisites, Nginx Package & UFW Firewall
 # ------------------------------------------------------------------------------
 if [[ "${RUN_HOST_SETUP}" =~ ^[Yy]$ ]]; then
   echo "==> [1/7] Installing host prerequisites, Nginx, and configuring UFW firewall..."
   sudo apt-get update -qq
-  sudo apt-get install -y -qq curl git tar xz-utils python3-dev build-essential openssl ufw zstd nginx
+  HOST_PKGS=(curl git tar xz-utils python3-dev build-essential openssl ufw zstd)
+  [[ "${EXPOSURE_MODE}" == "lan" ]] && HOST_PKGS+=(nginx)
+  sudo apt-get install -y -qq "${HOST_PKGS[@]}"
 
   sudo ufw default deny incoming
   sudo ufw default allow outgoing
   if [[ -n "${LAN_SUBNET}" ]]; then
+    # SSH is host administration, not part of the stack: keep it so nobody is locked out
     sudo ufw allow from "${LAN_SUBNET}" to any port 22 proto tcp
-    sudo ufw allow in on "${LAN_IFACE}" from "${LAN_SUBNET}" to "${LAN_IP}" port 443 proto tcp
-    sudo ufw allow in on "${LAN_IFACE}" from "${LAN_SUBNET}" to "${LAN_IP}" port 80 proto tcp
-    sudo ufw delete allow in on "${LAN_IFACE}" from "${LAN_SUBNET}" to "${LAN_IP}" port 3000 proto tcp 2>/dev/null || true
+    if [[ "${EXPOSURE_MODE}" == "lan" ]]; then
+      sudo ufw allow in on "${LAN_IFACE}" from "${LAN_SUBNET}" to "${LAN_IP}" port 443 proto tcp
+      sudo ufw allow in on "${LAN_IFACE}" from "${LAN_SUBNET}" to "${LAN_IP}" port 80 proto tcp
+      sudo ufw delete allow in on "${LAN_IFACE}" from "${LAN_SUBNET}" to "${LAN_IP}" port 3000 proto tcp 2>/dev/null || true
+    fi
   fi
   sudo ufw --force enable
 else
   echo "==> [1/7] Skipping full apt/UFW setup (ensuring required packages are installed)..."
-  if ! command -v nginx >/dev/null 2>&1; then
+  if [[ "${EXPOSURE_MODE}" == "lan" ]] && ! command -v nginx >/dev/null 2>&1; then
     sudo apt-get update -qq && sudo apt-get install -y -qq nginx
   fi
 fi
@@ -505,7 +567,17 @@ done < <(sudo cat "${USERS_REGISTRY}")
 # ------------------------------------------------------------------------------
 # Step 6: Start Loopback Open WebUI (127.0.0.1:8080) & Nginx HTTPS Reverse Proxy
 # ------------------------------------------------------------------------------
-echo "==> [5/7] Configuring Open WebUI (127.0.0.1:${WEBUI_INTERNAL_PORT}) behind Nginx HTTPS (https://${LAN_IP})..."
+if [[ "${EXPOSURE_MODE}" == "lan" ]]; then
+  WEBUI_ORIGINS="https://${LAN_IP}"
+  WEBUI_COOKIE_SECURE="true"
+  ACCESS_URL="https://${LAN_IP}"
+else
+  # Plain HTTP on loopback: Secure cookies are not reliable across browsers here
+  WEBUI_ORIGINS="http://127.0.0.1:${WEBUI_INTERNAL_PORT};http://localhost:${WEBUI_INTERNAL_PORT}"
+  WEBUI_COOKIE_SECURE="false"
+  ACCESS_URL="http://127.0.0.1:${WEBUI_INTERNAL_PORT}"
+fi
+echo "==> [5/7] Configuring Open WebUI (127.0.0.1:${WEBUI_INTERNAL_PORT}, access via ${ACCESS_URL})..."
 
 EXISTING_SECRET=$(sudo_get_env_val "${WEBUI_ENV_FILE}" "WEBUI_SECRET_KEY")
 if [[ -z "${EXISTING_SECRET}" ]]; then
@@ -516,9 +588,9 @@ JOINED_URLS=$(IFS=';'; echo "${BASE_URLS_LIST[*]}")
 JOINED_KEYS=$(IFS=';'; echo "${API_KEYS_LIST[*]}")
 
 sudo_upsert_env "${WEBUI_ENV_FILE}" "WEBUI_SECRET_KEY" "${EXISTING_SECRET}" "root:${WEBUI_USER}" "0640"
-sudo_upsert_env "${WEBUI_ENV_FILE}" "WEBUI_SESSION_COOKIE_SECURE" "true" "root:${WEBUI_USER}" "0640"
-sudo_upsert_env "${WEBUI_ENV_FILE}" "WEBUI_AUTH_COOKIE_SECURE" "true" "root:${WEBUI_USER}" "0640"
-sudo_upsert_env "${WEBUI_ENV_FILE}" "CORS_ALLOW_ORIGIN" "https://${LAN_IP}" "root:${WEBUI_USER}" "0640"
+sudo_upsert_env "${WEBUI_ENV_FILE}" "WEBUI_SESSION_COOKIE_SECURE" "${WEBUI_COOKIE_SECURE}" "root:${WEBUI_USER}" "0640"
+sudo_upsert_env "${WEBUI_ENV_FILE}" "WEBUI_AUTH_COOKIE_SECURE" "${WEBUI_COOKIE_SECURE}" "root:${WEBUI_USER}" "0640"
+sudo_upsert_env "${WEBUI_ENV_FILE}" "CORS_ALLOW_ORIGIN" "${WEBUI_ORIGINS}" "root:${WEBUI_USER}" "0640"
 sudo_upsert_env "${WEBUI_ENV_FILE}" "FORWARDED_ALLOW_IPS" "127.0.0.1" "root:${WEBUI_USER}" "0640"
 sudo_upsert_env "${WEBUI_ENV_FILE}" "ENABLE_OLLAMA_API" "false" "root:${WEBUI_USER}" "0640"
 sudo_upsert_env "${WEBUI_ENV_FILE}" "ENABLE_OPENAI_API" "true" "root:${WEBUI_USER}" "0640"
@@ -563,22 +635,23 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now open-webui.service
 sudo systemctl restart open-webui.service
 
-# Generate self-signed SAN TLS certificate owned strictly by root for Nginx
-HOST_SHORT=$(hostname -s 2>/dev/null || echo "localhost")
-if ! sudo test -f "${TLS_CERT}" || ! sudo test -f "${TLS_KEY}" || \
-   ! sudo openssl x509 -in "${TLS_CERT}" -noout -ext subjectAltName 2>/dev/null | grep -q "IP Address:${LAN_IP}"; then
-  echo "==> Generating self-signed SAN TLS certificate for ${LAN_IP} (${HOST_SHORT})..."
-  sudo openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
-    -keyout "${TLS_KEY}" \
-    -out "${TLS_CERT}" \
-    -subj "/CN=${LAN_IP}/O=LAN AI Stack/OU=HomeLab" \
-    -addext "subjectAltName=IP:${LAN_IP},DNS:${HOST_SHORT},DNS:localhost" >/dev/null 2>&1
-fi
-sudo chown root:root "${TLS_CERT}" "${TLS_KEY}"
-sudo chmod 0644 "${TLS_CERT}"
-sudo chmod 0600 "${TLS_KEY}"
+if [[ "${EXPOSURE_MODE}" == "lan" ]]; then
+  # Generate self-signed SAN TLS certificate owned strictly by root for Nginx
+  HOST_SHORT=$(hostname -s 2>/dev/null || echo "localhost")
+  if ! sudo test -f "${TLS_CERT}" || ! sudo test -f "${TLS_KEY}" || \
+     ! sudo openssl x509 -in "${TLS_CERT}" -noout -ext subjectAltName 2>/dev/null | grep -q "IP Address:${LAN_IP}"; then
+    echo "==> Generating self-signed SAN TLS certificate for ${LAN_IP} (${HOST_SHORT})..."
+    sudo openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+      -keyout "${TLS_KEY}" \
+      -out "${TLS_CERT}" \
+      -subj "/CN=${LAN_IP}/O=LAN AI Stack/OU=HomeLab" \
+      -addext "subjectAltName=IP:${LAN_IP},DNS:${HOST_SHORT},DNS:localhost" >/dev/null 2>&1
+  fi
+  sudo chown root:root "${TLS_CERT}" "${TLS_KEY}"
+  sudo chmod 0644 "${TLS_CERT}"
+  sudo chmod 0600 "${TLS_KEY}"
 
-NGINX_SITE_CONTENT="server {
+  NGINX_SITE_CONTENT="server {
     listen ${LAN_IP}:80;
     server_name ${LAN_IP} ${HOST_SHORT};
     return 301 https://${LAN_IP}\$request_uri;
@@ -615,25 +688,26 @@ server {
     }
 }"
 
-# Disable any default wildcard site in both sites-enabled and conf.d
-sudo find /etc/nginx/sites-enabled/ -maxdepth 1 ! -name 'lan-ai-stack.conf' -type l -delete 2>/dev/null || true
-if sudo test -f /etc/nginx/conf.d/default.conf; then
-  sudo mv /etc/nginx/conf.d/default.conf /etc/nginx/conf.d/default.conf.disabled
-fi
+  # Disable any default wildcard site in both sites-enabled and conf.d
+  sudo find /etc/nginx/sites-enabled/ -maxdepth 1 ! -name 'lan-ai-stack.conf' -type l -delete 2>/dev/null || true
+  if sudo test -f /etc/nginx/conf.d/default.conf; then
+    sudo mv /etc/nginx/conf.d/default.conf /etc/nginx/conf.d/default.conf.disabled
+  fi
 
-# Deploy to sites-enabled if nginx.conf includes it; otherwise deploy to conf.d
-if sudo grep -q 'sites-enabled' /etc/nginx/nginx.conf 2>/dev/null; then
-  sudo rm -f "${NGINX_CONFD_FILE}"
-  sudo_write_unit_if_changed "${NGINX_SITE_AVAIL}" "${NGINX_SITE_CONTENT}" || true
-  sudo ln -sfn "${NGINX_SITE_AVAIL}" "${NGINX_SITE_ENABLED}"
-else
-  sudo rm -f "${NGINX_SITE_ENABLED}" "${NGINX_SITE_AVAIL}"
-  sudo_write_unit_if_changed "${NGINX_CONFD_FILE}" "${NGINX_SITE_CONTENT}" || true
-fi
+  # Deploy to sites-enabled if nginx.conf includes it; otherwise deploy to conf.d
+  if sudo grep -q 'sites-enabled' /etc/nginx/nginx.conf 2>/dev/null; then
+    sudo rm -f "${NGINX_CONFD_FILE}"
+    sudo_write_unit_if_changed "${NGINX_SITE_AVAIL}" "${NGINX_SITE_CONTENT}" || true
+    sudo ln -sfn "${NGINX_SITE_AVAIL}" "${NGINX_SITE_ENABLED}"
+  else
+    sudo rm -f "${NGINX_SITE_ENABLED}" "${NGINX_SITE_AVAIL}"
+    sudo_write_unit_if_changed "${NGINX_CONFD_FILE}" "${NGINX_SITE_CONTENT}" || true
+  fi
 
-sudo nginx -t
-sudo systemctl enable --now nginx
-sudo systemctl reload nginx
+  sudo nginx -t
+  sudo systemctl enable --now nginx
+  sudo systemctl reload nginx
+fi
 
 # ------------------------------------------------------------------------------
 # Step 7: Configure Pre-Sleep VRAM Eviction & Activity-Aware Idle Auto-Suspend
@@ -818,8 +892,13 @@ else
   echo " Deployment Finished with Warnings (one or more Hermes profiles not ready)."
 fi
 echo "=============================================================================="
-echo "  - LAN Access URL:       https://${LAN_IP}  (via Nginx -> 127.0.0.1:${WEBUI_INTERNAL_PORT} [user: ${WEBUI_USER}])"
-echo "  - Self-Signed TLS Cert: ${TLS_CERT} (key locked to root:root 0600)"
+if [[ "${EXPOSURE_MODE}" == "lan" ]]; then
+  echo "  - LAN Access URL:       ${ACCESS_URL}  (via Nginx -> 127.0.0.1:${WEBUI_INTERNAL_PORT} [user: ${WEBUI_USER}])"
+  echo "  - Self-Signed TLS Cert: ${TLS_CERT} (key locked to root:root 0600)"
+else
+  echo "  - Local Access URL:     ${ACCESS_URL}  (localhost only [user: ${WEBUI_USER}])"
+  echo "  - Remote admin access:  ssh -L ${WEBUI_INTERNAL_PORT}:127.0.0.1:${WEBUI_INTERNAL_PORT} <admin>@<this-host>, then open ${ACCESS_URL}"
+fi
 echo "  - Ollama Backend:       http://127.0.0.1:11434/v1 (${OLLAMA_MODEL}, parallel=${OLLAMA_NUM_PARALLEL}, ctx=${OLLAMA_CONTEXT_LENGTH}) [user: ${OLLAMA_USER}]"
 echo "  - Idle Auto-Suspend:    target=${IDLE_SUSPEND_MINS}m total idle (timer: $(systemctl is-active lan-ai-idle-suspend.timer 2>/dev/null || echo disabled))"
 echo ""
