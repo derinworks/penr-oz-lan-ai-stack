@@ -1,12 +1,30 @@
-# Runtime logs and systemd journal exports
+# OS metadata (macOS)
+.DS_Store
+._*
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Runtime logs, systemd journals, PIDs, stamps, and atomic temp files
 *.journal
 *.log
+*.pid
+*.stamp
+*.tmp
 
 # Live secrets, registries, and environment configs
 .env
 *.env
 users.registry
 stack.conf
+
+# Rendered host-specific service, Nginx, and PF configs
+*.plist
+*.pre-lan-ai-stack
+lan-ai-stack.conf
+nginx.conf
+nginx-lan.conf
 
 # TLS certificates, private keys, and SQLite databases/backups
 *.key

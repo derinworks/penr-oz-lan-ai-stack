@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-sudo awk -F':' '{printf "User: %-12s | URL: http://127.0.0.1:%s/v1 | Key: %s\n", $1, $2, $3}' /etc/lan-ai-stack/users.registry
-ss -tlnp | grep 127.0.0.1:864
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+load_os_lib "${SCRIPT_DIR}"
+
+sudo awk -F':' '{printf "User: %-12s | URL: http://127.0.0.1:%s/v1 | Key: %s\n", $1, $2, $3}' "${USERS_REGISTRY}"
+os_list_hermes_ports
