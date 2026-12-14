@@ -140,8 +140,11 @@ register_users() {
   done
   sudo chmod 0600 "${USERS_REGISTRY}"
 
-  USER_COUNT=$(sudo grep -cvE '^[[:space:]]*$' "${USERS_REGISTRY}" || echo 1)
-  [[ "${USER_COUNT}" -lt 1 ]] && USER_COUNT=1
+  USER_COUNT=$(sudo grep -cvE '^[[:space:]]*$' "${USERS_REGISTRY}" 2>/dev/null || true)
+  USER_COUNT=$(printf '%s' "${USER_COUNT}" | tr -dc '0-9')
+  if [[ -z "${USER_COUNT}" || "${USER_COUNT}" -lt 1 ]]; then
+    USER_COUNT=1
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -170,6 +173,7 @@ install_uv_and_python_stacks() {
   rm -f "${HOME}/.local/bin/uv" "${HOME}/.local/bin/uvx"
 
   if [[ ! -x "${UV_BIN}" ]]; then
+    sudo mkdir -p "$(dirname "${UV_BIN}")"
     curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR="$(dirname "${UV_BIN}")" UV_NO_MODIFY_PATH=1 sh
   fi
 

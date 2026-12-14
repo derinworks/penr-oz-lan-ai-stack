@@ -123,10 +123,19 @@ macos_launchd_bootout() {
 
 macos_launchd_bootstrap_and_kickstart() {
   local label="$1" plist="$2"
+  local attempt
   sudo chown "root:${ROOT_GROUP}" "${plist}"
   sudo chmod 0644 "${plist}"
   sudo launchctl bootout "system/${label}" 2>/dev/null || true
-  sudo launchctl bootstrap system "${plist}"
+  for attempt in 1 2 3; do
+    if sudo launchctl bootstrap system "${plist}" 2>/dev/null; then
+      break
+    fi
+    if [[ "${attempt}" -eq 3 ]]; then
+      sudo launchctl bootstrap system "${plist}"
+    fi
+    sleep 1
+  done
   sudo launchctl kickstart -k "system/${label}" 2>/dev/null || true
 }
 
@@ -770,13 +779,13 @@ os_hermes_failure_hint() {
 # ------------------------------------------------------------------------------
 os_port_listeners() {
   local port="$1"
-  sudo lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $9}' | sed 's/->.*//'
+  (sudo lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true)     | awk 'NR>1 {addr=($NF=="(LISTEN)" ? $(NF-1) : $NF); sub(/->.*/, "", addr); print addr}'
 }
 
 os_list_web_port_notes() {
   local port
   for port in 80 443; do
-    sudo lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print "NOTE: another service listens on " $9}'
+    (sudo lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true)       | awk 'NR>1 {addr=($NF=="(LISTEN)" ? $(NF-1) : $NF); print "NOTE: another service listens on " addr}'
   done
 }
 
