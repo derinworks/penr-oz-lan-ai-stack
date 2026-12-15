@@ -72,8 +72,11 @@ os_service_path() {
 os_run_as_user() {
   local svc_user="$1" workdir="$2"
   shift 2
-  # BSD env lacks GNU -C; change directory cleanly inside sh before exec
-  sudo -u "${svc_user}" -H sh -c 'cd "$1" && shift && exec "$@"' _ "${workdir}" "$@"
+  # Start from /tmp so /bin/sh never calls getcwd() inside a restricted admin directory
+  (
+    cd /tmp
+    sudo -u "${svc_user}" -H sh -c 'cd "$1" && shift && exec "$@"' _ "${workdir}" "$@"
+  )
 }
 
 macos_next_system_id() {
@@ -112,7 +115,8 @@ os_ensure_service_user() {
   sudo mkdir -p "${svc_home}" "${LOG_DIR}"
   sudo chown "root:${ROOT_GROUP}" "${LOG_DIR}"
   sudo chmod 0755 "${LOG_DIR}"
-  sudo chown -R "${svc_user}:${svc_user}" "${svc_home}"
+  # Non-recursive chown: avoids EPERM on macOS App-Management-protected .app bundles (e.g., CuaDriver.app)
+  sudo chown "${svc_user}:${svc_user}" "${svc_home}"
   sudo chmod 0750 "${svc_home}"
 }
 
@@ -347,7 +351,7 @@ os_install_and_configure_ollama() {
   brew services stop ollama >/dev/null 2>&1 || true
 
   sudo mkdir -p "${OLLAMA_HOME}/.ollama/models" "${LOG_DIR}"
-  sudo chown -R "${OLLAMA_USER}:${OLLAMA_USER}" "${OLLAMA_HOME}"
+  sudo chown "${OLLAMA_USER}:${OLLAMA_USER}" "${OLLAMA_HOME}" "${OLLAMA_HOME}/.ollama" "${OLLAMA_HOME}/.ollama/models"
   sudo touch "${LOG_DIR}/ollama.out.log" "${LOG_DIR}/ollama.err.log"
   sudo chown "${OLLAMA_USER}:${OLLAMA_USER}" "${LOG_DIR}/ollama.out.log" "${LOG_DIR}/ollama.err.log"
 
@@ -428,14 +432,18 @@ os_configure_docker_access_for_hermes() {
   fi
 
   HERMES_DOCKER_HOST="unix://${sock}"
-  # Grant scoped macOS ACL traversal to parent dirs and rw ONLY on the Docker socket
+  # Grant scoped macOS ACL traversal to parent dirs and rw ONLY on the Docker socket (idempotent)
   local cur_dir
   cur_dir="$(dirname "${sock}")"
   while [[ "${cur_dir}" != "/" && "${cur_dir}" != "." ]]; do
-    sudo chmod +a "user:${HERMES_USER} allow search" "${cur_dir}" 2>/dev/null || true
+    if ! ls -led "${cur_dir}" 2>/dev/null | grep -q "user:${HERMES_USER} allow search"; then
+      sudo chmod +a "user:${HERMES_USER} allow search" "${cur_dir}" 2>/dev/null || true
+    fi
     cur_dir="$(dirname "${cur_dir}")"
   done
-  sudo chmod +a "user:${HERMES_USER} allow read,write" "${sock}" 2>/dev/null || true
+  if ! ls -le "${sock}" 2>/dev/null | grep -q "user:${HERMES_USER} allow read,write"; then
+    sudo chmod +a "user:${HERMES_USER} allow read,write" "${sock}" 2>/dev/null || true
+  fi
 }
 
 os_setup_hermes_service_template() {
