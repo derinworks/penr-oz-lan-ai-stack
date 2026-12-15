@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-gsettings set org.gnome.desktop.session idle-delay 300
-gsettings set org.gnome.desktop.screensaver lock-enabled false
-gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+load_os_lib "${SCRIPT_DIR}"
+
+os_idle_hint_set
